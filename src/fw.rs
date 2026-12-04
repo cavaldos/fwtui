@@ -87,6 +87,14 @@ pub trait Firewall {
     fn open(&self, port: &str, proto: &str) -> String;
     /// Close a port.
     fn close(&self, port: &str, proto: &str) -> String;
+    /// Enable (start) the firewall.
+    fn enable(&self) -> String {
+        format!("Enable/disable not supported for {}", self.name())
+    }
+    /// Disable (stop) the firewall.
+    fn disable(&self) -> String {
+        format!("Enable/disable not supported for {}", self.name())
+    }
     /// Backend capability note.
     fn note(&self) -> &'static str {
         ""
@@ -173,6 +181,22 @@ impl Firewall for Firewalld {
             format!("Error: {}", a.out)
         }
     }
+    fn enable(&self) -> String {
+        let r = run_priv("systemctl", &["start", "firewalld"]);
+        if r.ok {
+            "firewalld started".into()
+        } else {
+            format!("Error: {}", r.out)
+        }
+    }
+    fn disable(&self) -> String {
+        let r = run_priv("systemctl", &["stop", "firewalld"]);
+        if r.ok {
+            "firewalld stopped".into()
+        } else {
+            format!("Error: {}", r.out)
+        }
+    }
 }
 
 // ---------- ufw ----------
@@ -236,6 +260,22 @@ impl Firewall for Ufw {
             format!("Closed {spec}")
         } else {
             format!("Error: {}", a.out)
+        }
+    }
+    fn enable(&self) -> String {
+        let r = run_priv("ufw", &["--force", "enable"]);
+        if r.ok {
+            "ufw enabled".into()
+        } else {
+            format!("Error: {}", r.out)
+        }
+    }
+    fn disable(&self) -> String {
+        let r = run_priv("ufw", &["disable"]);
+        if r.ok {
+            "ufw disabled".into()
+        } else {
+            format!("Error: {}", r.out)
         }
     }
 }
@@ -376,6 +416,22 @@ impl Firewall for Nftables {
             format!("Error: {}", r.out)
         }
     }
+    fn enable(&self) -> String {
+        let r = run_priv("systemctl", &["start", "nftables"]);
+        if r.ok {
+            "nftables started".into()
+        } else {
+            format!("Error: {}", r.out)
+        }
+    }
+    fn disable(&self) -> String {
+        let r = run_priv("systemctl", &["stop", "nftables"]);
+        if r.ok {
+            "nftables stopped".into()
+        } else {
+            format!("Error: {}", r.out)
+        }
+    }
     fn note(&self) -> &'static str {
         "Manually added rules are lost on reboot (persist via /etc/nftables.conf)"
     }
@@ -490,6 +546,22 @@ impl Firewall for OpenSnitch {
     }
     fn close(&self, _: &str, _: &str) -> String {
         "OpenSnitch does not manage ports — use opensnitch-ui to manage applications".into()
+    }
+    fn enable(&self) -> String {
+        let r = run_priv("systemctl", &["start", "opensnitch"]);
+        if r.ok {
+            "opensnitch started".into()
+        } else {
+            format!("Error: {}", r.out)
+        }
+    }
+    fn disable(&self) -> String {
+        let r = run_priv("systemctl", &["stop", "opensnitch"]);
+        if r.ok {
+            "opensnitch stopped".into()
+        } else {
+            format!("Error: {}", r.out)
+        }
     }
     fn note(&self) -> &'static str {
         "Application firewall — service status only"

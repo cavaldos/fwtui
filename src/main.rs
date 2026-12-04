@@ -1,7 +1,10 @@
 mod fw;
 
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    event::{
+        self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        DisableMouseCapture, EnableMouseCapture,
+    },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -27,7 +30,13 @@ struct FwEntry {
 struct App {
     entries: Vec<FwEntry>,
     fw_state: ListState,
-    ports: Vec<Port>,
+    ports: Vec<Port>,     // visible view (sorted + filtered)
+    all_ports: Vec<Port>, // unfiltered
+    filter: String,
+    sort_col: usize, // 0 port, 1 proto, 2 state, 3 source
+    sort_asc: bool,
+    fw_area: Rect,     // captured each frame for mouse hit-testing
+    ports_area: Rect,
     table_state: TableState,
     message: String,
     input: Option<InputPopup>,
@@ -35,8 +44,9 @@ struct App {
 }
 
 struct InputPopup {
-    port: String,
-    proto_idx: usize, // 0 = tcp, 1 = udp
+    text: String,
+    proto_idx: usize, // 0 = tcp, 1 = udp (port popup only)
+    search: bool,
 }
 
 impl InputPopup {
@@ -55,6 +65,12 @@ impl App {
             entries: Vec::new(),
             fw_state: ListState::default(),
             ports: Vec::new(),
+            all_ports: Vec::new(),
+            filter: String::new(),
+            sort_col: 0,
+            sort_asc: true,
+            fw_area: Rect::default(),
+            ports_area: Rect::default(),
             table_state: TableState::default(),
             message: "Scanning...".into(),
             input: None,
@@ -91,7 +107,7 @@ impl App {
     }
 
     fn load_ports(&mut self) {
-        self.ports = self
+        self.all_ports = self
             .selected()
             .and_then(|e| {
                 if e.installed && e.active == Active::On {
@@ -101,12 +117,40 @@ impl App {
                 }
             })
             .unwrap_or_default();
-        if !self.ports.is_empty() && self.table_state.selected().is_none() {
-            self.table_state.select(Some(0));
+        self.apply_view();
+    }
+
+    /// Rebuild the visible port list: sort by column, then apply the filter.
+    fn apply_view(&mut self) {
+        let col = self.sort_col;
+        let asc = self.sort_asc;
+        let mut v = self.all_ports.clone();
+        v.sort_by(|a, b| {
+            let ord = match col {
+                1 => a.proto.cmp(&b.proto),
+                2 => a.state.cmp(&b.state),
+                3 => a.source.cmp(&b.source),
+                _ => port_key(a).cmp(&port_key(b)),
+            }
+            .then_with(|| port_key(a).cmp(&port_key(b)));
+            if asc {
+                ord
+            } else {
+                ord.reverse()
+            }
+        });
+        if !self.filter.is_empty() {
+            let f = self.filter.to_lowercase();
+            v.retain(|p| {
+                p.port.to_lowercase().contains(&f)
+                    || p.proto.contains(&f)
+                    || p.state.to_lowercase().contains(&f)
+                    || p.source.to_lowercase().contains(&f)
+            });
         }
-        if self.ports.is_empty() {
-            self.table_state.select(None);
-        }
+        self.ports = v;
+        self.table_state
+            .select(if self.ports.is_empty() { None } else { Some(0) });
     }
 
     fn move_fw(&mut self, delta: i32) {
@@ -157,11 +201,70 @@ impl App {
         self.load_ports();
     }
 
+    fn set_enabled(&mut self, enable: bool) {
+        let Some(entry) = self.selected() else {
+            return;
+        };
+        self.message = if enable {
+            entry.fw.enable()
+        } else {
+            entry.fw.disable()
+        };
+        self.refresh();
+    }
+
+    fn on_mouse(&mut self, m: MouseEvent) {
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                // firewall list rows (skip top border)
+                if in_area(self.fw_area, m.row, m.column) && m.row > self.fw_area.y {
+                    let idx = (m.row - self.fw_area.y - 1) as usize;
+                    if idx < self.entries.len() {
+                        self.fw_state.select(Some(idx));
+                        self.table_state.select(None);
+                        self.load_ports();
+                    }
+                    return;
+                }
+                // table rows (skip border + header)
+                if in_area(self.ports_area, m.row, m.column) && m.row >= self.ports_area.y + 2 {
+                    let idx = (m.row - self.ports_area.y - 2) as usize;
+                    if idx < self.ports.len() {
+                        self.table_state.select(Some(idx));
+                    }
+                }
+            }
+            MouseEventKind::ScrollUp => {
+                if in_area(self.fw_area, m.row, m.column) {
+                    self.move_fw(-1);
+                } else {
+                    self.move_port(-1);
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if in_area(self.fw_area, m.row, m.column) {
+                    self.move_fw(1);
+                } else {
+                    self.move_port(1);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn submit_input(&mut self) {
         let Some(input) = self.input.take() else {
             return;
         };
-        let port = input.port.trim().to_string();
+        if input.search {
+            // Filter was applied live while typing; Enter just closes. Empty query clears.
+            if input.text.trim().is_empty() {
+                self.filter.clear();
+                self.apply_view();
+            }
+            return;
+        }
+        let port = input.text.trim().to_string();
         // Validate port: number 1-65535 or range a-b
         let valid = port
             .split('-')
@@ -178,15 +281,31 @@ impl App {
     }
 }
 
+/// Sort key for the port column: numeric when possible, string fallback.
+fn port_key(p: &Port) -> (u64, String) {
+    let first = p.port.split('-').next().unwrap_or("");
+    (
+        first.parse::<u64>().unwrap_or(u64::MAX),
+        p.port.to_lowercase(),
+    )
+}
+
+/// True if the (row, col) point is inside the area.
+fn in_area(a: Rect, row: u16, col: u16) -> bool {
+    col >= a.x && col < a.x + a.width && row >= a.y && row < a.y + a.height
+}
+
 // ---------- TUI ----------
 
 fn ui(f: &mut Frame, app: &mut App) {
     let [fw_area, ports_area, help_area] = Layout::vertical([
         Constraint::Length(app.entries.len() as u16 + 2),
         Constraint::Min(6),
-        Constraint::Length(1),
+        Constraint::Length(3),
     ])
     .areas(f.area());
+    app.fw_area = fw_area;
+    app.ports_area = ports_area;
 
     // Detected firewalls
     let items: Vec<ListItem> = app
@@ -225,8 +344,24 @@ fn ui(f: &mut Frame, app: &mut App) {
     f.render_stateful_widget(list, fw_area, &mut app.fw_state);
 
     // Ports of the selected firewall
-    let header = Row::new(["Port", "Proto", "State", "Source"])
-        .style(Style::default().add_modifier(Modifier::BOLD));
+    let arrow = |col: usize| {
+        if app.sort_col == col {
+            if app.sort_asc {
+                " ▲"
+            } else {
+                " ▼"
+            }
+        } else {
+            ""
+        }
+    };
+    let header = Row::new([
+        format!("Port{}", arrow(0)),
+        format!("Proto{}", arrow(1)),
+        format!("State{}", arrow(2)),
+        format!("Source{}", arrow(3)),
+    ])
+    .style(Style::default().add_modifier(Modifier::BOLD));
     let rows: Vec<Row> = app
         .ports
         .iter()
@@ -248,6 +383,11 @@ fn ui(f: &mut Frame, app: &mut App) {
         .selected()
         .map(|e| e.fw.name().to_string())
         .unwrap_or_default();
+    let filter_tag = if app.filter.is_empty() {
+        String::new()
+    } else {
+        format!("   filter: {}", app.filter)
+    };
     let table = Table::new(
         rows,
         [
@@ -261,18 +401,31 @@ fn ui(f: &mut Frame, app: &mut App) {
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .title(format!("Ports — {title}")),
+            .title(format!("Ports — {title}{filter_tag}")),
     )
     .row_highlight_style(Style::default().bg(Color::DarkGray));
     f.render_stateful_widget(table, ports_area, &mut app.table_state);
 
     // Help + message
-    let help = Line::from(vec![
-        Span::styled("↑/↓ select", Style::default().fg(Color::Cyan)),
+    let help1 = Line::from(vec![
+        Span::styled("↑/↓ firewall", Style::default().fg(Color::Cyan)),
         Span::raw("  "),
+        Span::styled("Tab ports", Style::default().fg(Color::Cyan)),
+        Span::raw("  "),
+        Span::styled("1-4 sort col", Style::default().fg(Color::Cyan)),
+        Span::raw("  "),
+        Span::styled("s order", Style::default().fg(Color::Cyan)),
+        Span::raw("  "),
+        Span::styled("/ search", Style::default().fg(Color::Cyan)),
+    ]);
+    let help2 = Line::from(vec![
         Span::styled("o open port", Style::default().fg(Color::Green)),
         Span::raw("  "),
         Span::styled("x close port", Style::default().fg(Color::Red)),
+        Span::raw("  "),
+        Span::styled("e enable fw", Style::default().fg(Color::Green)),
+        Span::raw("  "),
+        Span::styled("d disable fw", Style::default().fg(Color::Red)),
         Span::raw("  "),
         Span::styled("r rescan", Style::default().fg(Color::Cyan)),
         Span::raw("  "),
@@ -289,21 +442,33 @@ fn ui(f: &mut Frame, app: &mut App) {
         Span::styled(format!(" {note} ·"), Style::default().fg(Color::DarkGray))
     };
     let msg = Line::from(vec![Span::raw(app.message.clone()), note_span]);
-    f.render_widget(Paragraph::new(vec![msg, help]), help_area);
+    f.render_widget(Paragraph::new(vec![msg, help1, help2]), help_area);
 
-    // Port input popup
+    // Port input / search popup
     if let Some(input) = &app.input {
         let area = centered_rect(40, 7, f.area());
-        let text = vec![
-            Line::from("Enter port to OPEN (e.g. 8080 or 5000-5010):"),
+        let (title, prompt) = if input.search {
+            ("Search ports (live)", "Type to filter the port list:")
+        } else {
+            (
+                "Open port",
+                "Enter port to OPEN (e.g. 8080 or 5000-5010):",
+            )
+        };
+        let mut text = vec![
+            Line::from(prompt),
             Line::from(Span::styled(
-                format!("> {}_", input.port),
+                format!("> {}_", input.text),
                 Style::default().add_modifier(Modifier::BOLD),
             )),
-            Line::from(vec![
+        ];
+        if input.search {
+            text.push(Line::from("Enter apply & close · Esc clear filter"));
+        } else {
+            text.push(Line::from(vec![
                 Span::raw("Protocol: "),
                 Span::styled(
-                    format!("[tcp]"),
+                    "[tcp]",
                     Style::default().fg(if input.proto_idx == 0 {
                         Color::Green
                     } else {
@@ -320,12 +485,12 @@ fn ui(f: &mut Frame, app: &mut App) {
                     }),
                 ),
                 Span::raw("  (Tab to switch)"),
-            ]),
-            Line::from("Enter to confirm · Esc to cancel"),
-        ];
+            ]));
+            text.push(Line::from("Enter to confirm · Esc to cancel"));
+        }
         f.render_widget(Clear, area);
         f.render_widget(
-            Paragraph::new(text).block(Block::default().borders(Borders::ALL).title("Open port")),
+            Paragraph::new(text).block(Block::default().borders(Borders::ALL).title(title)),
             area,
         );
     }
@@ -340,7 +505,7 @@ fn centered_rect(w: u16, h: u16, area: Rect) -> Rect {
 fn main() -> std::io::Result<()> {
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = ratatui::backend::CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -348,7 +513,11 @@ fn main() -> std::io::Result<()> {
     let res = run_loop(&mut terminal, &mut app);
 
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture
+    )?;
     terminal.show_cursor()?;
 
     res
@@ -360,62 +529,123 @@ fn run_loop(
 ) -> std::io::Result<()> {
     loop {
         terminal.draw(|f| ui(f, app))?;
-        if let Event::Key(key) = event::read()? {
-            if key.kind != KeyEventKind::Press {
-                continue;
-            }
-            if let Some(input) = app.input.as_mut() {
-                match key.code {
-                    KeyCode::Esc => app.input = None,
-                    KeyCode::Tab => input.proto_idx = 1 - input.proto_idx,
-                    KeyCode::Enter => app.submit_input(),
-                    KeyCode::Backspace => {
-                        input.port.pop();
-                    }
-                    KeyCode::Char(c) => {
-                        if key.modifiers.contains(KeyModifiers::CONTROL) && c == 'c' {
-                            app.should_quit = true;
-                        } else {
-                            input.port.push(c);
+        match event::read()? {
+            Event::Key(key) => {
+                if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+                if let Some(input) = app.input.as_mut() {
+                    if input.search {
+                        match key.code {
+                            KeyCode::Esc => {
+                                app.input = None;
+                                app.filter.clear();
+                                app.apply_view();
+                            }
+                            KeyCode::Enter => app.submit_input(),
+                            KeyCode::Backspace => {
+                                input.text.pop();
+                                app.filter = input.text.clone();
+                                app.apply_view();
+                            }
+                            KeyCode::Char(c) => {
+                                if key.modifiers.contains(KeyModifiers::CONTROL) && c == 'c' {
+                                    app.should_quit = true;
+                                } else {
+                                    input.text.push(c);
+                                    app.filter = input.text.clone();
+                                    app.apply_view();
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        match key.code {
+                            KeyCode::Esc => app.input = None,
+                            KeyCode::Tab => input.proto_idx = 1 - input.proto_idx,
+                            KeyCode::Enter => app.submit_input(),
+                            KeyCode::Backspace => {
+                                input.text.pop();
+                            }
+                            KeyCode::Char(c) => {
+                                if key.modifiers.contains(KeyModifiers::CONTROL) && c == 'c' {
+                                    app.should_quit = true;
+                                } else {
+                                    input.text.push(c);
+                                }
+                            }
+                            _ => {}
                         }
                     }
-                    _ => {}
-                }
-            } else {
-                match key.code {
-                    KeyCode::Char('q') | KeyCode::Char('Q') => app.should_quit = true,
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        app.should_quit = true
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => app.move_fw(1),
-                    KeyCode::Up | KeyCode::Char('k') => app.move_fw(-1),
-                    KeyCode::Tab | KeyCode::Char('J') => app.move_port(1),
-                    KeyCode::BackTab | KeyCode::Char('K') => app.move_port(-1),
-                    KeyCode::Char('r') | KeyCode::Char('R') => {
-                        app.message = "Rescanned.".into();
-                        app.refresh();
-                    }
-                    KeyCode::Char('o') | KeyCode::Char('O') => {
-                        if app
-                            .selected()
-                            .map(|e| e.installed && e.active == Active::On)
-                            == Some(true)
-                        {
+                } else {
+                    match key.code {
+                        KeyCode::Char('q') | KeyCode::Char('Q') => app.should_quit = true,
+                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            app.should_quit = true
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => app.move_fw(1),
+                        KeyCode::Up | KeyCode::Char('k') => app.move_fw(-1),
+                        KeyCode::Tab | KeyCode::Char('J') => app.move_port(1),
+                        KeyCode::BackTab | KeyCode::Char('K') => app.move_port(-1),
+                        KeyCode::Char('1') => {
+                            app.sort_col = 0;
+                            app.apply_view();
+                        }
+                        KeyCode::Char('2') => {
+                            app.sort_col = 1;
+                            app.apply_view();
+                        }
+                        KeyCode::Char('3') => {
+                            app.sort_col = 2;
+                            app.apply_view();
+                        }
+                        KeyCode::Char('4') => {
+                            app.sort_col = 3;
+                            app.apply_view();
+                        }
+                        KeyCode::Char('s') | KeyCode::Char('S') => {
+                            app.sort_asc = !app.sort_asc;
+                            app.apply_view();
+                        }
+                        KeyCode::Char('/') => {
                             app.input = Some(InputPopup {
-                                port: String::new(),
+                                text: app.filter.clone(),
                                 proto_idx: 0,
+                                search: true,
                             });
-                        } else {
-                            app.message = "This firewall is not running — cannot open ports.".into();
                         }
+                        KeyCode::Char('r') | KeyCode::Char('R') => {
+                            app.message = "Rescanned.".into();
+                            app.refresh();
+                        }
+                        KeyCode::Char('o') | KeyCode::Char('O') => {
+                            if app
+                                .selected()
+                                .map(|e| e.installed && e.active == Active::On)
+                                == Some(true)
+                            {
+                                app.input = Some(InputPopup {
+                                    text: String::new(),
+                                    proto_idx: 0,
+                                    search: false,
+                                });
+                            } else {
+                                app.message =
+                                    "This firewall is not running — cannot open ports.".into();
+                            }
+                        }
+                        KeyCode::Char('x') | KeyCode::Char('X') => app.toggle_selected(false),
+                        KeyCode::Char('e') | KeyCode::Char('E') => app.set_enabled(true),
+                        KeyCode::Char('d') | KeyCode::Char('D') => app.set_enabled(false),
+                        _ => {}
                     }
-                    KeyCode::Char('x') | KeyCode::Char('X') => app.toggle_selected(false),
-                    _ => {}
+                }
+                if app.should_quit {
+                    return Ok(());
                 }
             }
-            if app.should_quit {
-                return Ok(());
-            }
+            Event::Mouse(m) => app.on_mouse(m),
+            _ => {}
         }
     }
 }
