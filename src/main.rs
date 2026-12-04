@@ -2,8 +2,8 @@ mod fw;
 
 use crossterm::{
     event::{
-        self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-        DisableMouseCapture, EnableMouseCapture,
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+        MouseButton, MouseEvent, MouseEventKind,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -35,7 +35,7 @@ struct App {
     filter: String,
     sort_col: usize, // 0 port, 1 proto, 2 state, 3 source
     sort_asc: bool,
-    fw_area: Rect,     // captured each frame for mouse hit-testing
+    fw_area: Rect, // captured each frame for mouse hit-testing
     ports_area: Rect,
     table_state: TableState,
     message: String,
@@ -450,10 +450,7 @@ fn ui(f: &mut Frame, app: &mut App) {
         let (title, prompt) = if input.search {
             ("Search ports (live)", "Type to filter the port list:")
         } else {
-            (
-                "Open port",
-                "Enter port to OPEN (e.g. 8080 or 5000-5010):",
-            )
+            ("Open port", "Enter port to OPEN (e.g. 8080 or 5000-5010):")
         };
         let mut text = vec![
             Line::from(prompt),
